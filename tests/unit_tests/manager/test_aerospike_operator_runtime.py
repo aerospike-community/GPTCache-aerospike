@@ -257,7 +257,7 @@ def test_seal_lease_and_durable_boundary_refusals(boundary, monkeypatch, fault):
 
 @pytest.mark.parametrize("fault", [
     "uid", "gid", "hostname", "boot", "network", "mount", "process", "data",
-    "config", "source", "symlink", "hardlink", "hook", "permissions", "mode",
+    "config", "payload-root", "mode",
     "settlement", "container", "namespace"])
 def test_actual_os_guard_with_boundary_observations(boundary, monkeypatch, fault):
     # Do not replace _os_boundary, _Lease.check, _mint or the context validator.
@@ -284,17 +284,9 @@ def test_actual_os_guard_with_boundary_observations(boundary, monkeypatch, fault
         elif fault == "config":
             boundary.config.chmod(0o644)
             boundary.config.write_bytes(b"changed")
-        elif fault in ("source", "permissions"):
-            path = boundary.root / "source.py"
-            path.chmod(0o666 if fault == "permissions" else 0o644)
-            if fault == "source":
-                path.write_text("changed")
-        elif fault == "symlink":
-            (boundary.root / "link").symlink_to(boundary.root / "source.py")
-        elif fault == "hardlink":
-            os.link(boundary.root / "source.py", boundary.root / "link")
-        elif fault == "hook":
-            (boundary.root / "evil.pth").write_text("import malicious")
+        elif fault == "payload-root":
+            boundary.root.rename(boundary.root.with_name("moved-runtime"))
+            boundary.root.mkdir()
         elif fault in ("mode", "container"):
             # Even replacing only a transported proof cannot re-authorize it.
             lease.request["proof"]["incarnation"][
@@ -308,6 +300,62 @@ def test_actual_os_guard_with_boundary_observations(boundary, monkeypatch, fault
         assert lease.closed
     finally:
         lease.close()
+
+
+@pytest.mark.parametrize("fault", ["source", "permissions", "symlink", "hardlink", "hook"])
+def test_payload_checkpoint_refuses_drift(boundary, fault):
+    lease = rt._Lease(boundary.request, boundary.read)
+    try:
+        source = boundary.root / "source.py"
+        if fault in ("source", "permissions"):
+            source.chmod(0o666 if fault == "permissions" else 0o644)
+            if fault == "source":
+                source.write_text("changed")
+        elif fault == "symlink":
+            (boundary.root / "link").symlink_to(source)
+        elif fault == "hardlink":
+            os.link(source, boundary.root / "link")
+        else:
+            (boundary.root / "hook.pth").touch()
+        with pytest.raises(op.OperatorRefusal):
+            lease.check(verify_payload=True)
+        assert lease.closed
+    finally:
+        lease.close()
+    with pytest.raises(op.OperatorRefusal):
+        rt._Lease(boundary.request, boundary.read)
+
+
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="Optional SDK runtime requires Python >=3.11")
+@pytest.mark.parametrize("drift", [False, True])
+def test_dispatch_hashes_payload_at_entry_and_exit_only(boundary, monkeypatch, drift):
+    hashes = []
+    tree_digest = op._tree_digest
+
+    def hash_tree(path, **kwargs):
+        hashes.append(path)
+        return tree_digest(path, **kwargs)
+
+    def prepare(lease):
+        p = provider()
+        p.close = lambda: None
+
+        def initialize(**kwargs):
+            for _ in range(5):
+                lease.check()
+            if drift:
+                source = boundary.root / "source.py"
+                source.chmod(0o644)
+                source.write_text("changed during dispatch")
+
+        p._initialize_scope = initialize
+        return p
+
+    monkeypatch.setattr(op, "_tree_digest", hash_tree)
+    monkeypatch.setattr(rt, "_provider", prepare)
+    result = rt._dispatch(boundary.request, boundary.read)
+    assert result["status"] == ("REFUSED" if drift else "OK")
+    assert hashes == [str(boundary.root)] * 2
 
 
 def persist(boundary):

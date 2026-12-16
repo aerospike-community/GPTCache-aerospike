@@ -8,6 +8,15 @@ from gptcache.manager.scalar_data.aerospike_storage import (
 from gptcache.manager.vector_data.base import VectorBase, VectorData
 
 
+_MAX_FLOAT32_DIMENSION = 65536
+_NATIVE_TOP_K_LIMIT = 1000
+_METRIC_NAMES = {
+    "L2": "EUCLIDEAN_SQUARED",
+    "cosine": "COSINE_SIMILARITY",
+    "inner_product": "DOT_PRODUCT",
+}
+
+
 class AerospikeVectorStore(VectorBase):
     """Native VECTOR storage with exact, server-side scan-and-rank Top-K search.
 
@@ -19,8 +28,10 @@ class AerospikeVectorStore(VectorBase):
     def __init__(self, *, dimension, top_k=1, metric="L2", scalar_storage=None,
                  cluster_definition=None, namespace=None, cache_scope=None, behavior=None):
         self.dimension = _integer(dimension, 1, public=True)
+        if self.dimension > _MAX_FLOAT32_DIMENSION:
+            raise ValueError("FLOAT32 vector dimension must not exceed 65536")
         self.top_k = _integer(top_k, 1, public=True)
-        if metric not in ("L2", "cosine", "inner_product"):
+        if not isinstance(metric, str) or metric not in _METRIC_NAMES:
             raise ValueError("metric must be L2, cosine or inner_product")
         self.metric = metric
         self._closed = False
@@ -31,21 +42,45 @@ class AerospikeVectorStore(VectorBase):
             if any(value is not None for value in (
                     cluster_definition, namespace, cache_scope, behavior)):
                 raise ValueError("Connection options cannot accompany scalar_storage")
-            scalar_storage._ready()
             self._storage = scalar_storage
         else:
             self._storage = AerospikeStorage(
                 cluster_definition=cluster_definition, namespace=namespace,
                 cache_scope=cache_scope, behavior=behavior)
-            try:
+        try:
+            self._storage._open()
+            self._sdk = self._storage._sdk
+            self._check_capabilities()
+            if self._owns_storage:
                 self._storage._configuration()
-            except BaseException:
-                self._storage.close()
-                raise
-        self._sdk = self._storage._sdk
-        self._dataset = self._sdk.DataSet.of(self._storage.namespace, "gptc_v")
-        self._manifest = self._storage._dataset("root").id(_json(
-            ["gptc", 1, self._storage.cache_scope, "vmeta"]))
+            else:
+                self._storage._ready()
+            self._dataset = self._sdk.DataSet.of(self._storage.namespace, "gptc_v")
+            self._manifest = self._storage._dataset("root").id(_json(
+                ["gptc", 1, self._storage.cache_scope, "vmeta"]))
+        except BaseException as exc:
+            if self._owns_storage:
+                try:
+                    self.close()
+                except BaseException:
+                    raise exc
+            raise
+
+    def _check_capabilities(self):
+        cluster = self._storage._cluster
+        supports_vector = getattr(cluster, "supports_vector", None)
+        supports_top_k = getattr(cluster, "supports_query_top_k", None)
+        if (not callable(supports_vector) or not callable(supports_top_k)
+                or not hasattr(self._sdk, "VectorDistanceMetric")):
+            raise AerospikeStorageError(
+                "Aerospike vector storage requires aerospike-sdk==1.1.0; "
+                "install GPTCache with its 'aerospike' extra")
+        vector_supported = supports_vector()
+        top_k_supported = supports_top_k()
+        if not vector_supported or not top_k_supported:
+            raise AerospikeStorageError(
+                "Aerospike vector storage requires VECTOR and Top-K support on every node "
+                "(Aerospike Server 8.2.1 or later)")
 
     def _open(self):
         if self._closed:
@@ -138,22 +173,19 @@ class AerospikeVectorStore(VectorBase):
         self._schema()
         storage = self._storage
         exp = self._sdk.Exp
-        name = {"L2": "euclidean_squared_distance", "cosine": "cosine_similarity",
-                "inner_product": "dot_product"}[self.metric]
-        distance = getattr(exp, name)(vector, exp.vector_bin("vec"))
-        transport = storage._transport
-        projections = [transport.ExpOperation.read(
-            field, expression, transport.ExpReadFlags.DEFAULT) for field, expression in (
-                ("d", distance), ("qid", exp.int_bin("qid")),
-                ("fmt", exp.int_bin("fmt")), ("dim", exp.int_bin("dim")),
-                ("scope", exp.string_bin("scope")))]
+        metric = getattr(self._sdk.VectorDistanceMetric, _METRIC_NAMES[self.metric])
+        distance = exp.vector_distance(metric, vector, exp.vector_bin("vec"))
         query = storage._session.query(self._dataset).with_txn(None).where(
-            storage._eq("scope", storage.cache_scope)).with_op_projection(
-                *projections)
-        if limit <= 1000:
+            storage._eq("scope", storage.cache_scope))
+        # Preserve rows with unknown distances so the projection check fails closed.
+        query = query.bin("d").select_from(distance, ignore_eval_failure=True)
+        for name in ("qid", "fmt", "dim", "scope"):
+            query = query.bin(name).get()
+        if limit <= _NATIVE_TOP_K_LIMIT:
             query = query.order_by(
-                "d", self._sdk.OrderByType.DOUBLE,
-                self._sdk.Order.ASC if self.metric == "L2" else self._sdk.Order.DESC,
+                "d", self._sdk.BinDataType.DOUBLE, metric.nearest_order,
+            ).then_order_by(
+                "qid", self._sdk.BinDataType.INTEGER, self._sdk.Order.ASC,
             ).top_k(limit)
         rows = query.execute(on_error=self._sdk.ErrorStrategy.IN_STREAM)
         result = {}
@@ -171,14 +203,16 @@ class AerospikeVectorStore(VectorBase):
                 identity = _integer(bins["qid"], 1)
                 storage._physical(row.key, self._key(identity))
                 score = float(bins["d"])
-                score = score if self.metric == "L2" else (
-                    1.0 - score if self.metric == "cosine" else -score)
                 if identity in result:
                     raise AerospikeStorageError("Duplicate vector search result")
-                result[identity] = score
+                result[identity] = score if self.metric == "L2" else -score
         finally:
             rows.close()
-        return heapq.nsmallest(limit, ((score, identity) for identity, score in result.items()))
+        ranked = heapq.nsmallest(limit, ((rank, identity) for identity, rank in result.items()))
+        if self.metric == "cosine":
+            # Convert only after ranking: distinct similarities can round to the same distance.
+            return [(1.0 + rank, identity) for rank, identity in ranked]
+        return ranked
 
     def delete(self, ids):
         self._open()
@@ -229,8 +263,13 @@ class AerospikeVectorStore(VectorBase):
         vector = self._bins(row, identity)["vec"]
         if not isinstance(vector, self._sdk.Vector):
             raise AerospikeStorageError("Embedding is not a native VECTOR")
-        array = np.asarray(vector.numpy_value)
-        self._vector(array)
+        if vector.element_type != self._sdk.VectorElementType.FLOAT32:
+            raise AerospikeStorageError("Stored VECTOR must have FLOAT32 elements")
+        array = np.asarray(vector)
+        if (array.dtype != np.float32 or array.shape != (self.dimension,)
+                or not np.isfinite(array).all()
+                or (self.metric == "cosine" and not np.any(array))):
+            raise AerospikeStorageError("Invalid stored FLOAT32 embedding")
         return array.copy()
 
     def update_embeddings(self, data_id, emb):

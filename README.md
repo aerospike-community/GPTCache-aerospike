@@ -20,6 +20,9 @@ Slash Your LLM API Costs by 10x 💰, Boost Speed by 100x ⚡
 
 `pip install gptcache`
 
+For optional Aerospike scalar and native-vector storage, see the
+[Aerospike setup guide](docs/aerospike-schema.md#current-scmrt-and-native-vector-implementation).
+
 ## 🚀 What is GPTCache?
 
 ChatGPT and various large language models (LLMs) boast incredible versatility, enabling the development of a wide range of applications. However, as your application grows in popularity and encounters higher traffic levels, the expenses related to LLM API calls can become substantial. Additionally, LLM services might exhibit slow response times, especially when dealing with a significant number of requests.

@@ -16,11 +16,13 @@ changing their historical review status.
   Nonzero legacy admissions still require recovery. Query candidates are
   re-read by primary key inside MRT; enumeration is not a snapshot.
 - Error phases: `ABORTED_TRANSACTION` for confirmed rollback,
-  `UNKNOWN_TRANSACTION` for uncertain commit/abort. Only confirmed aborts whose
-  failures are transient MRT conflicts are retried, with jittered backoff, at
-  most 32 attempts and the effective SC query timeout as the retry-admission
-  budget. Unknown/abandoned commit or abort is never replayed; operation
-  acknowledgments are not commit receipts.
+  `UNKNOWN_TRANSACTION` for uncertain commit/abort. Public SDK
+  `*_CLOSE_ABANDONED` statuses confirm that writes were rolled forward/back;
+  only transaction monitor cleanup remains. An incomplete roll, such as
+  `ROLL_BACK_ABANDONED`, is never replayed. Only completed rollbacks after
+  transient MRT conflicts are retried, with jittered backoff, at most 32
+  attempts and the effective SC query timeout as the retry-admission budget.
+  Operation acknowledgments are not commit receipts.
 - Nonpositive signed-int64 scalar neighbor IDs return misses; mutations require
   positive IDs. Omitted policies supply a fifteen-second query deadline;
   explicit caller deadlines remain unchanged.

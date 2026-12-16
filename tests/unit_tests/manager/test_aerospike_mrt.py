@@ -336,19 +336,36 @@ def test_shared_provider_abort_cannot_reset_another_threads_scope_state(transact
     assert events == ["begin", "abort", "begin", "commit"]
 
 
-def test_shared_provider_ready_waits_for_scope_transaction_to_commit(transactional):
+@pytest.mark.parametrize("outcome", ["commit", "abort"])
+def test_shared_provider_ready_waits_for_scope_transaction_to_settle(transactional, outcome):
     storage, session, module, events = transactional
-    entered, release, checking, ready = Event(), Event(), Event(), Event()
+    storage._active = False
+    original_boot = storage._boot
+    boot = "00000000-0000-4000-8000-000000000002"
+    entered, release, checking, checked = Event(), Event(), Event(), Event()
+    finalizer = getattr(session, outcome)
+    status = finalizer.return_value
 
-    def activate():
-        storage._active = True
+    def settle():
         entered.set()
         assert release.wait(5)
+        return status
+
+    finalizer.side_effect = settle
+
+    def activate():
+        storage._boot, storage._active = boot, True
+        if outcome == "abort":
+            raise module.AerospikeStorageError("abort scope activation")
 
     def check_ready():
         checking.set()
-        storage._ready()
-        ready.set()
+        try:
+            storage._ready()
+            return storage._boot, storage._active
+        finally:
+            assert storage._transaction_session.get() is None
+            checked.set()
 
     with ThreadPoolExecutor(max_workers=2) as executor:
         first = executor.submit(storage._run_atomic, activate)
@@ -356,9 +373,131 @@ def test_shared_provider_ready_waits_for_scope_transaction_to_commit(transaction
             assert entered.wait(5)
             second = executor.submit(check_ready)
             assert checking.wait(5)
-            assert not ready.wait(0.1)
+            assert not checked.wait(0.1)
         finally:
             release.set()
-        first.result(timeout=5)
-        second.result(timeout=5)
-    assert ready.is_set()
+        if outcome == "commit":
+            first.result(timeout=5)
+            assert second.result(timeout=5) == (boot, True)
+        else:
+            with pytest.raises(module.AerospikeStorageError) as error:
+                first.result(timeout=5)
+            assert error.value.phase == "ABORTED_TRANSACTION"
+            with pytest.raises(module.AerospikeStorageError, match="validated ACTIVE metadata"):
+                second.result(timeout=5)
+            assert (storage._boot, storage._active) == (original_boot, False)
+    assert events == ["begin", outcome]
+    assert storage._transaction_session.get() is None
+
+
+@pytest.fixture(params=["offline", "released"])
+def public_transactional(request, monkeypatch):
+    if request.param == "released":
+        from importlib import metadata
+
+        try:
+            sdk_version = metadata.version("aerospike-sdk")
+        except metadata.PackageNotFoundError:
+            pytest.skip("Optional Aerospike SDK wheel is not installed")
+        if sdk_version not in ("1.0.0", "1.1.0"):
+            pytest.skip("Requires a supported public Aerospike SDK release")
+        # Import the wheel enum before the transactional fixture installs its SDK doubles.
+        from aerospike_sdk import TxnStatus
+    else:
+        from enum import Enum
+
+        TxnStatus = Enum("TxnStatus", {
+            name: name.lower() for name in (
+                "COMMITTED", "ALREADY_COMMITTED", "ROLL_FORWARD_CLOSE_ABANDONED",
+                "ABORTED", "ALREADY_ABORTED", "ROLL_BACK_CLOSE_ABANDONED", "ROLL_BACK_ABANDONED",
+            )
+        })
+
+    storage, session, module, events = request.getfixturevalue("transactional")
+    monkeypatch.setattr(storage._sdk, "TxnStatus", TxnStatus, raising=False)
+    session.commit.return_value = TxnStatus.COMMITTED
+    session.abort.return_value = TxnStatus.ABORTED
+    return storage, session, module, events, TxnStatus
+
+
+@pytest.mark.parametrize("status_name", [
+    "COMMITTED", "ALREADY_COMMITTED", "ROLL_FORWARD_CLOSE_ABANDONED",
+])
+def test_sc_public_commit_confirms_rolled_forward_writes(public_transactional, status_name):
+    storage, session, _, events, statuses = public_transactional
+    session.commit.return_value = getattr(statuses, status_name)
+    operation = Mock(return_value="result")
+    assert storage._run_atomic(operation) == "result"
+    assert events == ["begin", "commit"]
+    operation.assert_called_once_with()
+    session.commit.assert_called_once_with()
+    session.abort.assert_not_called()
+    assert storage._transaction_session.get() is None
+
+
+@pytest.mark.parametrize("status_name", [
+    "ABORTED", "ALREADY_ABORTED", "ROLL_BACK_CLOSE_ABANDONED",
+])
+def test_sc_public_abort_allows_conflict_retry_after_rollback(public_transactional, monkeypatch, status_name):
+    from test_aerospike_storage import SDKError
+
+    storage, session, module, events, statuses = public_transactional
+    monkeypatch.setattr(module.time, "sleep", Mock())
+    session.abort.return_value = getattr(statuses, status_name)
+    operation = Mock(side_effect=[SDKError(module_code("MRT_BLOCKED")), "result"])
+    assert storage._run_atomic(operation) == "result"
+    assert events == ["begin", "abort", "begin", "commit"]
+    assert operation.call_count == 2
+    session.abort.assert_called_once_with()
+    assert storage._transaction_session.get() is None
+
+
+def test_sc_public_cleanup_only_abort_preserves_operation_exception(public_transactional):
+    storage, session, _, _, statuses = public_transactional
+    session.abort.return_value = statuses.ROLL_BACK_CLOSE_ABANDONED
+    failure = ValueError("invalid operation")
+    operation = Mock(side_effect=failure)
+    with pytest.raises(ValueError) as error:
+        storage._run_atomic(operation)
+    assert error.value is failure
+    operation.assert_called_once_with()
+    session.abort.assert_called_once_with()
+    assert storage._transaction_session.get() is None
+
+
+@pytest.mark.parametrize("finalizer, outcome", [
+    ("commit", "wrong_direction"), ("commit", "string"), ("commit", "native"), ("commit", "exception"),
+    ("abort", "deferred_rollback"), ("abort", "wrong_direction"), ("abort", "string"), ("abort", "native"),
+    ("abort", "exception"), ("abort", "same_exception"),
+])
+def test_sc_public_unconfirmed_finalization_is_never_replayed(public_transactional, finalizer, outcome):
+    from test_aerospike_storage import SDKError
+
+    storage, session, module, _, statuses = public_transactional
+    failure = SDKError(module_code("MRT_BLOCKED")) if finalizer == "abort" else None
+    operation = Mock(side_effect=failure)
+    finalize = getattr(session, finalizer)
+    cause = None
+    if outcome in ("exception", "same_exception"):
+        cause = failure if outcome == "same_exception" else RuntimeError("finalization failed")
+        finalize.side_effect = cause
+    else:
+        finalize.return_value = {
+            "deferred_rollback": statuses.ROLL_BACK_ABANDONED,
+            "wrong_direction": statuses.COMMITTED if finalizer == "abort" else statuses.ABORTED,
+            "string": statuses.ABORTED.value if finalizer == "abort" else statuses.COMMITTED.value,
+            "native": (storage._transport.AbortStatus.OK if finalizer == "abort"
+                       else storage._transport.CommitStatus.OK),
+        }[outcome]
+    with pytest.raises(module.AerospikeStorageError) as error:
+        storage._run_atomic(operation)
+    assert error.value.phase == "UNKNOWN_TRANSACTION"
+    assert not error.value.retryable
+    if cause is not None:
+        assert error.value.__cause__ is cause
+    else:
+        assert str(error.value.__cause__) == "Transaction {} was not confirmed".format(finalizer)
+    operation.assert_called_once_with()
+    session.transaction.assert_called_once_with()
+    finalize.assert_called_once_with()
+    assert storage._transaction_session.get() is None

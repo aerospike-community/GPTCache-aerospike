@@ -196,7 +196,7 @@ class TestOptionalSelection:
                           namespace="n", cache_scope="s")
             except ModuleNotFoundError as exc:
                 assert exc.name == "aerospike_sdk"
-                assert "Install it separately" in str(exc)
+                assert "'aerospike' extra" in str(exc)
                 assert isinstance(exc.__cause__, ModuleNotFoundError)
             else:
                 raise AssertionError("missing SDK accepted")
@@ -745,10 +745,8 @@ def _install_sdk_policy(monkeypatch):
     transport = types.ModuleType("aerospike_async")
     transport.__file__ = __file__
     transport.Key, transport.FilterExpression = Key, Exp
-    transport.AbortStatus = types.SimpleNamespace(
-        OK="aborted", ALREADY_ABORTED="already_aborted", ROLL_BACK_ABANDONED="rollback_abandoned")
-    transport.CommitStatus = types.SimpleNamespace(
-        OK="committed", ALREADY_COMMITTED="already_committed", ROLL_FORWARD_ABANDONED="rollforward_abandoned")
+    transport.AbortStatus = Enum("AbortStatus", "OK ALREADY_ABORTED ROLL_BACK_ABANDONED CLOSE_ABANDONED")
+    transport.CommitStatus = Enum("CommitStatus", "OK ALREADY_COMMITTED ROLL_FORWARD_ABANDONED CLOSE_ABANDONED")
     monkeypatch.setitem(sys.modules, "aerospike_async", transport)
     policy = types.ModuleType("aerospike_sdk.policy")
     policy.Settings, policy.Mode, policy.OpKind, policy.OpShape = Settings, Mode, Kind, Shape

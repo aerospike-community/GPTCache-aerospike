@@ -122,7 +122,6 @@ class _Journal:
             _require(not members or members == ["runtime"], "JOURNAL_NOT_EMPTY")
             if members:
                 from gptcache.manager.scalar_data._aerospike_operator_runtime import _verify_bundle
-                _tree_digest(os.path.join(path, "runtime"))
                 _verify_bundle(os.path.join(path, "runtime"))
             lock = os.open("lock", os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
                            0o600, dir_fd=directory)
@@ -836,7 +835,6 @@ class _FixedRuntime:
         _require(sys.version_info >= (3, 11), "SDK_RUNTIME_REQUIRES_PYTHON_311")
         _require(os.path.isdir(self.path),
                  "FIXED_BUNDLE_MISSING_PREPARE_TRUSTED_RUNTIME_WITH_SDK_NO_AUTO_INSTALL")
-        self.check()
         _require(_bytes(source) == _bytes(os.path.join(self.path, _RUNTIME_RELATIVE)),
                  "FRAMEWORK_RUNTIME_SOURCE_MISMATCH")
         provider = os.path.join(os.path.dirname(__file__), "aerospike_storage.py")
@@ -859,7 +857,7 @@ class _FixedRuntime:
             finally:
                 os.close(fd)
         from gptcache.manager.scalar_data._aerospike_operator_runtime import _verify_bundle
-        _verify_bundle(self.path)
+        _verify_bundle(self.path, expected=self.expected)
 
     def check(self):
         _require(_tree_digest(self.path) == self.expected, "RUNTIME_PAYLOAD_CHANGED")
@@ -977,7 +975,7 @@ class DockerMaintenanceOperator:
         _require(manifest == self.manifest and digest == self.digest, "MANIFEST_CHANGED")
         _require(_host_id() == manifest["host"] and
                  self.docker.daemon() == manifest["daemon"], "DEPLOYMENT_CHANGED")
-        self.runtime.check()
+        # prepare() authenticates provenance; execute() hashes around each invocation.
         owners = [self._boundary(mode) for mode in ("public", "maintenance")]
         _require(sum(row["State"]["Running"] is True for row in owners) <= 1,
                  "CONCURRENT_DATA_OWNERS_HISTORY_UNSAFE")
@@ -1334,6 +1332,7 @@ class DockerMaintenanceOperator:
         """
         with _Journal(self.journal_dir, self.digest) as journal:
             self._deployment(journal)
+            self.runtime.check()
             _require(journal.state["state"] == "PUBLIC", "MAINTENANCE_GATE")
             control = journal.state["controller"]
             self._live(journal, control, public_writers=True)
@@ -1357,6 +1356,7 @@ class DockerMaintenanceOperator:
             yield register
             _require(len(registered) == 1, "WRITER_REGISTRATION_REQUIRED")
             self._deployment(journal)
+            self.runtime.check()
             control["stage"], control["public_verified"] = "finished", True
             journal._control(control, public=True)
 

@@ -1397,7 +1397,7 @@ def test_runtime_bundle_rejects_unsafe_payload_tree(controller, fault):
         instance.runtime.check()
 
 
-@pytest.mark.parametrize("failure", ["", "timeout", "nonzero", "oversize"])
+@pytest.mark.parametrize("failure", ["", "timeout", "nonzero", "oversize", "payload-drift"])
 def test_fixed_runtime_transport_retains_live_stdin_and_uses_fixed_argv(controller,
                                                                       monkeypatch, failure):
     instance, _, _, _ = controller
@@ -1418,6 +1418,9 @@ def test_fixed_runtime_transport_retains_live_stdin_and_uses_fixed_argv(controll
                 assert json.loads(self.stdin.getvalue()) == {"operation": "ready"}
                 if failure == "timeout":
                     raise subprocess.TimeoutExpired("redacted", timeout)
+                if failure == "payload-drift":
+                    (Path(instance.runtime.path) / "source-shaped-fixture.txt").write_text(
+                        "changed while the child ran")
                 self.out.write(b"x" * (1024 * 1024 + 1) if failure == "oversize"
                                else b'{"fixed":"response"}')
                 self.returncode = 3 if failure == "nonzero" else 0
@@ -1434,7 +1437,8 @@ def test_fixed_runtime_transport_retains_live_stdin_and_uses_fixed_argv(controll
 
     monkeypatch.setattr(op.subprocess, "Popen", Child)
     if failure:
-        with pytest.raises(op.OperatorRefusal):
+        match = "RUNTIME_PAYLOAD_CHANGED" if failure == "payload-drift" else None
+        with pytest.raises(op.OperatorRefusal, match=match):
             op._FixedRuntime.execute(instance.runtime, MAINTENANCE, {"operation": "ready"})
     else:
         assert op._FixedRuntime.execute(instance.runtime, MAINTENANCE, {"operation": "ready"}) == {

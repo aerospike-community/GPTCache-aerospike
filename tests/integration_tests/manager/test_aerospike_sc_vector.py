@@ -226,6 +226,10 @@ def test_native_vector_top_k_matches_numpy_and_supports_lifecycle(sc_storage, me
         ordered = sorted((float(score), i + 1) for i, score in enumerate(expected))[:3]
         assert [identity for _, identity in actual] == [identity for _, identity in ordered]
         np.testing.assert_allclose([score for score, _ in actual], [score for score, _ in ordered], atol=1e-6)
+        returned = vector.get_embeddings(2)
+        assert returned.dtype == np.float32 and returned.flags.writeable
+        np.testing.assert_array_equal(returned, embeddings[1])
+        returned[0] = 42
         np.testing.assert_array_equal(vector.get_embeddings(2), embeddings[1])
         assert vector.get_embeddings(999) is None
         assert vector.delete([2, 999]) is True
@@ -238,6 +242,73 @@ def test_native_vector_top_k_matches_numpy_and_supports_lifecycle(sc_storage, me
     finally:
         vector.close()
     assert not storage._closed
+
+
+@pytest.mark.parametrize("metric, expected_score", [("L2", 0.0), ("cosine", 0.0),
+                                                     ("inner_product", -1.0)])
+def test_vector_exact_ties_at_native_cutoff_and_in_fallback(sc_storage, metric, expected_score):
+    from gptcache.manager import VectorBase
+    from gptcache.manager.vector_data.base import VectorData
+
+    storage, _, _ = sc_storage
+    vector = VectorBase("aerospike", scalar_storage=storage, dimension=3, metric=metric)
+    embedding = np.array([1, 0, 0], dtype=np.float32)
+    try:
+        vector.mul_add([VectorData(qid, embedding) for qid in range(1003, 0, -1)])
+        for limit in (1, 1000, 1001):
+            assert vector.search(embedding, top_k=limit) == [
+                (expected_score, qid) for qid in range(1, limit + 1)]
+    finally:
+        vector.close()
+
+
+def test_cosine_ranks_by_similarity_when_public_distances_round_equal(sc_storage):
+    from gptcache.manager import VectorBase
+    from gptcache.manager.vector_data.base import VectorData
+
+    storage, _, _ = sc_storage
+    vector = VectorBase("aerospike", scalar_storage=storage, dimension=2, metric="cosine")
+    query = np.array([1, 0], dtype=np.float32)
+    embeddings = np.array([[1e-20, 1], [2e-20, 1]], dtype=np.float32)
+    try:
+        vector.mul_add([VectorData(1, embeddings[0]), VectorData(2, embeddings[1])])
+        # Both distances round to 1.0, but qid 2 has the larger raw similarity.
+        expected = [(1.0, 2), (1.0, 1)]
+        for limit in (1, 2, 1001):
+            assert vector.search(query, top_k=limit) == expected[:limit]
+    finally:
+        vector.close()
+
+
+@pytest.mark.parametrize("corruption", ["not_vector", "element_type", "dimension"])
+def test_vector_search_rejects_returned_unknown_distance(sc_storage, corruption):
+    from aerospike_sdk import Vector
+    from gptcache.manager import VectorBase
+    from gptcache.manager.scalar_data.aerospike_storage import AerospikeStorageError
+    from gptcache.manager.vector_data.base import VectorData
+
+    storage, _, _ = sc_storage
+    vector = VectorBase("aerospike", scalar_storage=storage, dimension=3)
+    query = np.ones(3, dtype=np.float32)
+    payloads = {
+        "not_vector": [1.0, 1.0, 1.0],
+        "element_type": Vector(np.ones(3, dtype=np.float64)),
+        "dimension": Vector(np.ones(2, dtype=np.float32)),
+    }
+    try:
+        vector.mul_add([VectorData(1, query)])
+        key = vector._key(2)
+        _, status = storage._point(storage._write("upsert", key).put(
+            dict(fmt=1, scope=storage.cache_scope, qid=2, dim=3, vec=payloads[corruption])), key)
+        assert status == "ok"
+        with pytest.raises(AerospikeStorageError):
+            vector.get_embeddings(2)
+        # The invalid row ranks last: limit 2 should still return and validate it.
+        for limit in (2, 1001):
+            with pytest.raises(AerospikeStorageError, match="Invalid vector search projection"):
+                vector.search(query, top_k=limit)
+    finally:
+        vector.close()
 
 
 def test_vector_scope_isolation_dimension_validation_and_standalone_reopen(sc_storage):

@@ -3,9 +3,20 @@
 ## Current SC/MRT and native-vector implementation
 
 This section supersedes conflicting transaction, bootstrap, enumeration, and
-vector-scope statements in the historical AP design below. It records the
-implementation changes requested on 2026-11-09; it does not change historical
-review verdicts or claim released-client qualification.
+vector-scope statements in the historical AP design below. It does not change
+historical review verdicts or qualify the separate AP operator with new SDKs.
+
+The optional Aerospike backend requires Python 3.11+; core GPTCache still
+supports Python 3.8.1+. Install the extra from this checkout:
+
+```sh
+python -m pip install '.[aerospike]'
+```
+
+The extra pins the public `aerospike-sdk==1.1.0` release, which in turn pins
+`aerospike-native==1.1.0`. No SDK is installed at runtime. The separate AP
+operator's approved SDK/transport bundles and deployment requirements are
+unchanged; this extra does not qualify v1.1.0 for that operator.
 
 - The all-node namespace configuration must explicitly identify AP or SC.
   SC operations use the synchronous `aerospike-sdk` transaction context. A whole
@@ -29,16 +40,20 @@ review verdicts or claim released-client qualification.
   attestation or a vector-index synchronization guarantee. Existing ACTIVE scopes
   retain their boot identity and counters. The AP operator/bootstrap/recovery
   path remains unchanged and does not provide multi-record atomicity.
-- Confirmed rollback is reported as `ABORTED_TRANSACTION`; failed/uncertain
-  commit or abort is `UNKNOWN_TRANSACTION`, with the cause preserved. Only
-  confirmed aborts caused exclusively by `MRT_BLOCKED` or
-  `MRT_VERSION_MISMATCH` are retried, with a fresh transaction, jittered backoff,
-  at most 32 attempts, and retry admission bounded by the effective SC query
-  deadline. Commit/abort statuses are checked explicitly; abandoned or uncertain
-  completion is never replayed. Iterable inputs are retained across attempts.
-  Per-command acknowledgments in `outcomes`
-  are not commit receipts. IDs reserved only inside a successfully aborted MRT
-  were never published and can be allocated again.
+- Confirmed rollback is reported as `ABORTED_TRANSACTION`; failed or unconfirmed
+  commit or abort is `UNKNOWN_TRANSACTION`, with the cause preserved. The public
+  SDK `ROLL_FORWARD_CLOSE_ABANDONED` and `ROLL_BACK_CLOSE_ABANDONED` statuses
+  confirm the writes were rolled forward or back, respectively; only closing the
+  transaction monitor was deferred. `ROLL_BACK_ABANDONED` means rollback itself
+  was deferred, not confirmed. It is never replayed, nor are an unconfirmed
+  commit (including the preview's `ROLL_FORWARD_ABANDONED`) or a finalization
+  exception. The preview retains its original native status checks.
+  Only confirmed rollbacks after failures caused exclusively by `MRT_BLOCKED`
+  or `MRT_VERSION_MISMATCH` permit a retry, with a fresh transaction, jittered
+  backoff, at most 32 attempts, and retry admission bounded by the effective SC
+  query deadline. Iterable inputs are retained across attempts. Per-command
+  acknowledgments in `outcomes` are not commit receipts. IDs reserved only inside
+  a successfully aborted MRT were never published and can be allocated again.
 - Nonpositive signed-int64 neighbor IDs, including Faiss's `-1` sentinel, return
   a scalar miss. Mutations still require positive IDs.
 - An omitted `behavior` uses a child of the SDK default with a fifteen-second
@@ -57,6 +72,35 @@ review verdicts or claim released-client qualification.
 The optional `VectorBase("aerospike", ...)` provider implements the existing
 vector-store interface. It can share an `AerospikeStorage` via `scalar_storage`
 without owning its connection, or own a separately configured connection.
+Native vectors require Aerospike Server **8.2.1 or later on every node**. The
+vector provider checks both public cluster capabilities, `supports_vector()`
+and `supports_query_top_k()`, when it opens.
+
+For example, for a provisioned strong-consistency namespace:
+
+```python
+import numpy as np
+from aerospike_sdk.sync import ClusterDefinition
+from gptcache.manager import CacheBase, VectorBase, get_data_manager
+
+scalar = CacheBase(
+    "aerospike",
+    cluster_definition=ClusterDefinition("localhost", 3000),
+    namespace="test_sc",
+    cache_scope="chat",
+)
+try:
+    vector = VectorBase("aerospike", scalar_storage=scalar, dimension=3, top_k=5)
+    try:
+        manager = get_data_manager(scalar, vector)
+        embedding = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+        manager.save("one question", "one answer", embedding)
+        print(manager.search(embedding))
+    finally:
+        vector.close()
+finally:
+    scalar.close()
+```
 
 | Record | Set and key | Required bins |
 |---|---|---|
@@ -64,29 +108,33 @@ without owning its connection, or own a separately configured connection.
 | One embedding | `gptc_v`, `J(["gptc",1,cache_scope,"v",qid])` | `fmt=1`, exact `scope`, positive int64 `qid`, positive integer `dim`, native FLOAT32 VECTOR `vec` |
 
 Vector records and schema never expire. A scope's dimension is checked on every
-operation before mutation; embeddings must be finite 1-D float32-representable
-values, and cosine rejects zero vectors. Batch upsert/delete uses MRT on SC.
+operation before mutation; the configured dimension is 1–65,536. Embeddings
+must be finite 1-D float32-representable values, and cosine rejects zero vectors.
+Reads return an independent `numpy.ndarray` of dtype `float32`. Batch
+upsert/delete uses MRT on SC.
 Vector keys are externally supplied scalar IDs, not a second allocator.
 Deletion is by those IDs, not by truncating sets. There are no collection bins
 whose growth is unbounded: one embedding and fixed metadata per vector record.
 
-Search projects server-side `euclidean_squared_distance`, `cosine_similarity`,
-or `dot_product`, then applies `order_by`/`top_k` for limits up to 1000. Larger
-positive int64 limits use an exact fallback: stream every scoped distance/ID
-projection and select the requested nearest results locally, without truncating
-to the native Top-K ceiling. This fallback transfers and retains metadata for
-all matching records, not their embeddings. Returned
-`(distance, id)` tuples are closest first: squared L2, `1-cosine`, or negative dot
-product. This is exact brute-force scan-and-rank over the scoped vector set,
-not an ANN/HNSW secondary index; embeddings are not downloaded for ranking.
-No separate vector service is used. Native VECTOR and Top-K-capable client/server
-builds are required; a public artifact is not qualified by these local tests.
+Search projects server-side `Exp.vector_distance(...)`, then applies native
+Top-K for limits up to 1000, with ascending question ID breaking exact ties
+even at the cutoff. Larger positive int64 limits use an exact fallback: stream
+every scoped distance/ID projection and select the requested nearest results
+locally with the same tie-breaker, without truncating to the native Top-K
+ceiling. This fallback transfers and retains metadata for all matching records,
+not their embeddings. Returned `(distance, id)` tuples are closest first:
+squared L2 (`L2`), `1 - cosine similarity` (`cosine`), or negative dot product
+(`inner_product`). This is exact brute-force scan-and-rank over the scoped
+vector set, not an ANN/HNSW secondary index; embeddings are not downloaded for
+ranking. No separate vector service is used. Search rejects a returned row
+with an unknown distance (for example, if the stored vector has the wrong
+element type or dimension). Native Top-K ranks such rows last, so a limited
+search is not a full integrity check.
 
 The unchanged data manager still calls scalar insert and vector add separately.
 Using Aerospike for both does **not** make those two calls one transaction.
-The executable example is `scripts/aerospike_quickstart.py`; SC/MRT and native
-vector live regressions are in
-`tests/integration_tests/manager/test_aerospike_sc_vector.py`.
+SC/MRT and native-vector live regressions are in
+[`tests/integration_tests/manager/test_aerospike_sc_vector.py`](../tests/integration_tests/manager/test_aerospike_sc_vector.py).
 
 ## 1. Review boundary and input audit
 
@@ -2064,6 +2112,10 @@ All trusted launchers/admins must refuse application/server restart while that
 journal is set; no gate compliance is inferred from Docker inspect alone.
 Durability here covers operator-process crash with intact host storage, not
 power loss. A missing/corrupt previously known journal fails closed.
+Enrollment can be retried after an exception that rolls back its newly created
+files. An abrupt exit that leaves partial files is not retried automatically:
+an incomplete first enrollment cannot be distinguished safely from a damaged
+existing journal.
 
 Concrete entry from an owned public service, not from an already-hermetic toy:
 
@@ -2115,6 +2167,18 @@ Internal mode receives a bounded structured request via stdin/pipe, not a shell
 command or credential-bearing argv. Manifest cannot provide arbitrary program
 names. Read-only code/config/runtime mounts and minimal writable temp paths
 must be preflighted; no network install or image pull at recovery time.
+This AP recipe is qualified only for Linux x86-64 with host and runtime
+UID 1000 (runtime GID 1000), the fixed glibc loader, and the explicitly
+approved SDK/transport bundles. The historical editable SDK is accepted only
+at the approved revision, not from arbitrary branches or working trees.
+The controller verifies bundle provenance at operation entry and checks the
+bundle digest before and after each runtime invocation. The runtime checks its
+mounted payload digest at entry and before reporting success. Between these
+checks, it revalidates the mount mode and root identity, controller lease and
+journal, process inventory, network, config, and data. Host administrators
+must keep the read-only bundle fixed for the attempt; the mount does not
+prevent host-side writes. Detected drift refuses the outcome and leaves the
+maintenance gate closed.
 The SDK cluster definition inside that runtime is concretely
 `aerospike_sdk.sync.ClusterDefinition("127.0.0.1", 3000)` connected there,
 not the old host public endpoint. Session/policies obey all existing model

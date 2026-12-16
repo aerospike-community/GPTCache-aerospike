@@ -134,7 +134,7 @@ def _mounts():
     return result
 
 
-def _os_boundary(request):
+def _os_boundary(request, root):
     """Recheck what is observable without granting the payload a Docker socket.
 
     Host PID/daemon/clean-stop evidence is pinned in the locked receipt. Container
@@ -169,6 +169,12 @@ def _os_boundary(request):
     _require(all("ro" in mounts.get(p, ()) for p in (
         _ROOT, _JOURNAL, _CONFIG)) and
         "rw" in mounts.get(_DATA, ()), "RUNTIME_MOUNT_MODE_CHANGED")
+    current_root = op._path_fd(_ROOT, directory=True)
+    try:
+        _require(op._identity(os.fstat(current_root)) == op._identity(os.fstat(root)),
+                 "RUNTIME_PAYLOAD_ROOT_CHANGED")
+    finally:
+        os.close(current_root)
     directory = op._path_fd(_DATA, directory=True)
     data_file = None
     try:
@@ -182,11 +188,7 @@ def _os_boundary(request):
         if data_file is not None:
             os.close(data_file)
         os.close(directory)
-    config = deployment["configs"][mode]
-    _require(op._identity(os.stat(_CONFIG)) ==
-             [config["device"], config["inode"]] and
-             hashlib.sha256(op._bytes(_CONFIG)).hexdigest()
-             == config["sha256"], "RUNTIME_CONFIG_CHANGED")
+    op._resource(dict(deployment["configs"][mode], path=_CONFIG))
     if mode == "maintenance":
         _require(sorted(os.listdir(_NET)) == ["lo"],
                  "RUNTIME_NETWORK_EXPOSED")
@@ -200,8 +202,6 @@ def _os_boundary(request):
                 actual.append((row["ticks"], row["argv_sha256"]))
     _require(sorted(actual) == expected and op._process(1) is not None,
              "RUNTIME_PROCESS_INVENTORY_CHANGED")
-    _require(op._tree_digest(_ROOT, _journal_overlay=True) == proof["payload"],
-             "RUNTIME_PAYLOAD_CHANGED")
 
 
 class _Lease:
@@ -213,19 +213,26 @@ class _Lease:
         self.closed = False
         self.directory = None
         self.lock = None
+        self.root = None
         try:
             op = _operator()
+            self.root = op._path_fd(_ROOT, directory=True)
             self.directory = op._directory(_JOURNAL)
             self.lock = os.open("lock", os.O_RDONLY | os.O_NOFOLLOW,
                                 dir_fd=self.directory)
-            self.check()
+            self.check(verify_payload=True)
         except BaseException:
             self.close()
             raise
 
-    def check(self):
+    def check(self, *, verify_payload=False):
         try:
             self._check()
+            if verify_payload:
+                # The enrolled host keeps the read-only bundle fixed for this attempt.
+                digest = _operator()._tree_digest(_ROOT, _journal_overlay=True)
+                _require(digest == self.request["proof"]["payload"], "RUNTIME_PAYLOAD_CHANGED")
+                self._check()
         except BaseException:
             self.closed = True
             raise
@@ -280,11 +287,11 @@ class _Lease:
                  (request["intent"] is None or
                   control.get("intents", {}).get(request["intent"]["intent_id"]) ==
                   request["intent"]), "RUNTIME_REQUEST_NOT_DURABLE")
-        _os_boundary(request)
+        _os_boundary(request, self.root)
 
     def close(self):
         self.closed = True
-        for name in ("lock", "directory"):
+        for name in ("lock", "directory", "root"):
             fd = getattr(self, name, None)
             if fd is not None:
                 os.close(fd)
@@ -465,7 +472,7 @@ def _dispatch(request, transport):
                             "INVALID_RECOVERY_RESULT")
                         status = value
                     response["results"].append({"qid": qid, "status": status})
-        lease.check()
+        lease.check(verify_payload=True)
         response["status"] = ("OK" if all(
             r["status"] in ("PURGED", "ABSENT") for r in response["results"]) else "PARTIAL")
     except Exception as exc:
@@ -804,11 +811,12 @@ def _verify_members(root, packages):
              "BUNDLE_SDK_SOURCE_MEMBER_MISMATCH")
 
 
-def _verify_bundle(root):
+def _verify_bundle(root, *, expected=None):
     """Verify concrete member provenance, not merely the presence of ELF magic."""
     op = _operator()
     root = Path(root)
-    op._tree_digest(str(root))
+    digest = op._tree_digest(str(root))
+    _require(expected is None or digest == expected, "RUNTIME_PAYLOAD_CHANGED")
     description = op._load(op._bytes(str(root / "runtime.json"), limit=8 * 1024 * 1024))
     op._keys(description, "version platform python packages libraries files")
     _require(description["version"] == 1 and description["platform"] ==

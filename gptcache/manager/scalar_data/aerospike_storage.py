@@ -292,6 +292,10 @@ class AerospikeStorage(CacheStorage):
     a child of DEFAULT supplies a fifteen-second query deadline. Explicit caller
     deadlines must be finite and positive and are never lengthened. The owned
     session is bound once to a preserving child policy.
+
+    Scope-state checks and atomic operations on a shared instance are serialized
+    across threads, including SDK commit/abort and local rollback. The lock is
+    reentrant so nested storage calls can reuse the current transaction.
     """
 
     def __init__(self, *, cluster_definition, namespace, cache_scope, behavior=None):
@@ -310,7 +314,7 @@ class AerospikeStorage(CacheStorage):
                 raise
             raise ModuleNotFoundError(
                 "Aerospike storage requires the optional aerospike-sdk package. "
-                "Install it separately in a Python >=3.11 environment; "
+                "Install GPTCache with its 'aerospike' extra in a Python >=3.11 environment; "
                 "GPTCache does not install it at runtime.",
                 name="aerospike_sdk",
             ) from exc
@@ -369,9 +373,13 @@ class AerospikeStorage(CacheStorage):
         transport_name = next(iter(transports))
         transport_distribution = metadata.distribution(transport_name)
         supported = {("0.9.0a5", "aerospike-async", "0.6.0a6+gptcache.enumfix1"),
-                     ("1.0.0", "aerospike-native", "1.0.0")}
+                     ("1.0.0", "aerospike-native", "1.0.0"),
+                     ("1.1.0", "aerospike-native", "1.1.0")}
         if (distribution.version, transport_name, transport_distribution.version) not in supported:
-            raise AerospikeStorageError("Unsupported SDK/declared transport version pair")
+            raise AerospikeStorageError(
+                "Unsupported SDK/declared transport version pair "
+                "({} / {}=={}); install GPTCache with its 'aerospike' extra".format(
+                    distribution.version, transport_name, transport_distribution.version))
         transport = import_module(transport_name.replace("-", "_"))
         _module_owned(transport_distribution, transport)
         if sdk.Exp is not transport.FilterExpression:
@@ -392,6 +400,7 @@ class AerospikeStorage(CacheStorage):
                 "gptcache_" + uuid.uuid4().hex,
                 reads=policy.Settings(read_touch_ttl_percent=-1),
                 reads_query=policy.Settings(allow_scans_with_where=True, max_retries=0),
+                # Apply to both write scopes, regardless of SDK operation classification.
                 writes=policy.Settings(max_retries=0),
             )
         self._check_behavior()
@@ -498,6 +507,23 @@ class AerospikeStorage(CacheStorage):
             raise AerospikeStorageError("Namespace consistency mode is unverified or inconsistent")
         self._sc = modes == {"true"}
 
+    def _transaction_confirmed(self, status, *, abort):
+        public = getattr(self._sdk, "TxnStatus", None)
+        if public is not None:
+            # Only monitor close may be deferred. An abandoned roll itself isn't confirmed.
+            complete = (
+                (public.ABORTED, public.ALREADY_ABORTED, public.ROLL_BACK_CLOSE_ABANDONED)
+                if abort else
+                (public.COMMITTED, public.ALREADY_COMMITTED, public.ROLL_FORWARD_CLOSE_ABANDONED)
+            )
+            return any(status is member for member in complete)
+        # The supported preview returns native enum instances, not necessarily singletons.
+        if abort:
+            native = self._transport.AbortStatus
+            return isinstance(status, native) and status in (native.OK, native.ALREADY_ABORTED)
+        native = self._transport.CommitStatus
+        return isinstance(status, native) and status in (native.OK, native.ALREADY_COMMITTED)
+
     @contextmanager
     def _transaction(self):
         if not self._sc or self._transaction_session.get() is not None:
@@ -510,16 +536,14 @@ class AerospikeStorage(CacheStorage):
                 try:
                     yield
                 except BaseException as exc:
-                    failure = exc
                     status = session.abort()
-                    if status not in (self._transport.AbortStatus.OK,
-                                      self._transport.AbortStatus.ALREADY_ABORTED):
+                    if not self._transaction_confirmed(status, abort=True):
                         raise AerospikeStorageError("Transaction abort was not confirmed")
+                    failure = exc
                     raise
                 else:
                     status = session.commit()
-                    if status not in (self._transport.CommitStatus.OK,
-                                      self._transport.CommitStatus.ALREADY_COMMITTED):
+                    if not self._transaction_confirmed(status, abort=False):
                         raise AerospikeStorageError("Transaction commit was not confirmed")
                 finally:
                     self._transaction_session.reset(token)
@@ -541,12 +565,13 @@ class AerospikeStorage(CacheStorage):
                     ) from exc
                 raise
             raise AerospikeStorageError(
-                "SC transaction failed; do not blindly replay an uncertain commit",
+                "SC transaction failed; do not blindly replay an uncertain transaction",
                 phase="UNKNOWN_TRANSACTION",
             ) from exc
 
     @_synchronized
     def _run_atomic(self, operation):
+        # Snapshot and rollback must share the lock with SDK transaction completion.
         if not self._sc or self._transaction_session.get() is not None:
             with self._transaction():
                 return operation()
