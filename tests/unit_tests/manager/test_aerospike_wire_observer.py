@@ -12,8 +12,8 @@ import zlib
 import pytest
 
 
-SOURCE = Path(__file__).resolve().parents[3] / (
-    "tests/integration_tests/manager/aerospike_wire_observer.py")
+INTEGRATION_TESTS = Path(__file__).resolve().parents[3] / "tests/integration_tests"
+SOURCE = INTEGRATION_TESTS / "utils/aerospike_wire_observer.py"
 SPEC = importlib.util.spec_from_file_location("wire_observer_test_subject", SOURCE)
 SUBJECT = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(SUBJECT)
@@ -152,7 +152,7 @@ def test_session_read_fault_passes_point_frame_and_withholds_scan(monkeypatch):
 
 @pytest.mark.parametrize("enabled", [False, True])
 def test_frozen_fixture_diagnostics_are_explicit_not_ordinary_contract_tests(enabled):
-    path = SOURCE.with_name("conftest.py")
+    path = INTEGRATION_TESTS / "conftest.py"
     spec = importlib.util.spec_from_file_location("diagnostic_collection_subject", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)

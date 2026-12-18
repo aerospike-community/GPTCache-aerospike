@@ -7,10 +7,18 @@ from unittest.mock import MagicMock, Mock, call
 import numpy as np
 import pytest
 
-from test_aerospike_storage import Record, Row, model, no_network_or_installs, sdk
+from test_aerospike_storage import Code, Record, Row, model, no_network_or_installs, queue, sdk
+from gptcache import Cache, Config
+from gptcache.adapter.api import get, init_similar_cache
+from gptcache.manager.data_manager import SSDataManager
+from gptcache.manager.eviction.distributed_cache import NoOpEviction
+from gptcache.manager.scalar_data.base import CacheData
 from gptcache.manager.scalar_data.aerospike_storage import AerospikeStorage, AerospikeStorageError
 from gptcache.manager.vector_data.aerospike import AerospikeVectorStore
-from gptcache.manager.vector_data.base import VectorData
+from gptcache.manager.vector_data.base import VectorBase, VectorData
+from gptcache.similarity_evaluation import (
+    KReciprocalEvaluation, SearchDistanceEvaluation, SimilarityEvaluation,
+)
 
 
 @pytest.fixture
@@ -34,6 +42,81 @@ def vector(capable_model):
     storage, session, module = capable_model
     result = AerospikeVectorStore(scalar_storage=storage, dimension=3)
     return result, storage, session, module
+
+
+@pytest.mark.parametrize("metric", ["inner_product", "cosine"])
+@pytest.mark.parametrize("api", ["direct", "default_adapter", "kreciprocal"])
+def test_non_l2_cache_initialization_rejects_l2_evaluators(capable_model, metric, api):
+    storage, session, _ = capable_model
+    backend = AerospikeVectorStore(scalar_storage=storage, dimension=3, metric=metric)
+    manager = SSDataManager(storage, backend, None, NoOpEviction(), 10, 1)
+    cache = Cache()
+    with pytest.raises(ValueError, match=f"Aerospike metric '{metric}'.*incompatible"):
+        if api == "default_adapter":
+            init_similar_cache(cache_obj=cache, data_manager=manager,
+                               embedding=SimpleNamespace(to_embeddings=Mock()))
+        else:
+            evaluation = (KReciprocalEvaluation(backend) if api == "kreciprocal"
+                          else SearchDistanceEvaluation())
+            cache.init(data_manager=manager, similarity_evaluation=evaluation)
+    assert not cache.has_init
+    assert cache.data_manager is None
+    assert not session.executed
+
+
+@pytest.mark.parametrize("aerospike", [True, False])
+def test_default_adapter_evaluator_is_accepted_for_l2_and_other_backends(vector, aerospike):
+    backend, storage, _, _ = vector
+    if not aerospike:
+        backend = Mock(spec=VectorBase)
+    manager = SSDataManager(storage, backend, None, NoOpEviction(), 10, 1)
+    cache = Cache()
+    init_similar_cache(cache_obj=cache, data_manager=manager,
+                       embedding=SimpleNamespace(to_embeddings=Mock()))
+    assert cache.has_init
+    assert cache.similarity_evaluation.range() == (0.0, 4.0)
+
+
+@pytest.mark.parametrize("metric,weak,close", [
+    ("inner_product", -0.1, -0.95),
+    ("cosine", 0.9, 0.05),
+])
+def test_adapter_uses_explicit_non_l2_evaluator_for_hit_threshold(
+        capable_model, monkeypatch, metric, weak, close):
+    storage, _, _ = capable_model
+    backend = AerospikeVectorStore(scalar_storage=storage, dimension=3, metric=metric)
+    # Mock the provider responses, not cache initialization, manager, or adapter.
+    monkeypatch.setattr(backend, "search", Mock(side_effect=[[(weak, 1)], [(close, 1)]]))
+    monkeypatch.setattr(storage, "get_data_by_id", Mock(return_value=CacheData("other", "hit")))
+    manager = SSDataManager(storage, backend, None, NoOpEviction(), 10, 1)
+
+    class MetricEvaluation(SimilarityEvaluation):
+        def range(self):
+            return 0.0, 1.0
+
+        def evaluation(self, src_dict, cache_dict, **kwargs):
+            distance, _ = cache_dict["search_result"]
+            return (1.0 - distance) / 2 if metric == "inner_product" else 1.0 - distance / 2
+
+    cache = Cache()
+    init_similar_cache(cache_obj=cache, data_manager=manager,
+                       embedding=SimpleNamespace(to_embeddings=Mock(return_value=np.ones(3))),
+                       evaluation=MetricEvaluation(),
+                       config=Config(similarity_threshold=0.8, disable_report=True))
+    assert get("weak", cache_obj=cache) is None
+    assert get("close", cache_obj=cache) == "hit"
+
+
+def test_paired_cache_treats_stale_vector_candidate_as_a_miss(vector, monkeypatch):
+    backend, storage, session, _ = vector
+    monkeypatch.setattr(backend, "search", Mock(return_value=[(0.0, 1)]))
+    queue(session, Row(storage._key("q", 1), result_code=Code.KEY_NOT_FOUND_ERROR))
+    manager = SSDataManager(storage, backend, None, NoOpEviction(), 10, 1)
+    cache = Cache()
+    init_similar_cache(cache_obj=cache, data_manager=manager,
+                       embedding=SimpleNamespace(to_embeddings=Mock(return_value=np.ones(3))))
+    assert get("stale", cache_obj=cache) is None
+    backend.search.assert_called_once()  # No candidate refill if Top-K included stale vectors.
 
 
 def test_factory_lazily_forwards_only_aerospike_options(monkeypatch):

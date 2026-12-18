@@ -12,6 +12,9 @@ import sys
 
 import pytest
 
+if sys.platform != "linux":
+    pytest.skip("The Aerospike AP operator uses Linux process and filesystem APIs", allow_module_level=True)
+
 from gptcache.manager.scalar_data import aerospike_operator as op
 
 

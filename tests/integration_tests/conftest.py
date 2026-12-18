@@ -11,7 +11,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
-import select
+import platform
 import subprocess
 import sys
 import threading
@@ -22,7 +22,7 @@ import pytest
 
 def pytest_addoption(parser):
     parser.addoption("--aerospike-mandatory-live", action="store_true",
-                     help="Missing optional SDK or unreachable server must fail, not skip.")
+                     help="Missing live test prerequisites must fail, not skip.")
     parser.addoption("--aerospike-diagnostics", action="store_true",
                      help="Include explicit owned/frozen-fixture diagnostic experiments.")
 
@@ -43,14 +43,21 @@ def pytest_collection_modifyitems(config, items):
 @pytest.fixture(scope="session")
 def aerospike_live_environment(request):
     mandatory = request.config.getoption("--aerospike-mandatory-live")
-    if importlib.util.find_spec("aerospike_sdk") is None:
+
+    def unavailable(reason):
         if mandatory:
-            pytest.fail("Mandatory live run requires the approved optional aerospike-sdk")
-        pytest.skip("Optional aerospike-sdk is not installed")
+            pytest.fail(reason)
+        pytest.skip(reason)
+
+    # Check before importing the Linux-only operator or using its fixture.
+    if sys.platform != "linux" or platform.machine() != "x86_64":
+        unavailable("AP/operator tests require a Linux x86_64 host")
     path = os.environ.get("GPTCACHE_AEROSPIKE_LIVE_ENV")
     if not path:
-        pytest.fail("Supply GPTCACHE_AEROSPIKE_LIVE_ENV with explicit OWN deployment authority; "
+        unavailable("Supply GPTCACHE_AEROSPIKE_LIVE_ENV with explicit OWN deployment authority; "
                     "tests never adopt an arbitrary localhost service")
+    if importlib.util.find_spec("aerospike_sdk") is None:
+        unavailable("Live AP/operator tests require the optional aerospike-sdk")
     config_path = Path(path)
     assert config_path.is_absolute() and config_path.is_file()
     config = json.loads(config_path.read_text())
@@ -69,6 +76,17 @@ def aerospike_live_environment(request):
         operator._boundary(mode)
     config["operator"] = operator
     return config
+
+
+@pytest.fixture(scope="session")
+def aerospike_legacy_transport(request):
+    from utils.aerospike_live_worker import legacy_diagnostics_supported
+
+    if not legacy_diagnostics_supported():
+        reason = "This diagnostic requires the legacy aerospike_async SDK"
+        if request.config.getoption("--aerospike-mandatory-live"):
+            pytest.fail(reason)
+        pytest.skip(reason)
 
 
 @pytest.fixture(scope="session")
@@ -98,9 +116,11 @@ def aerospike_initialized(aerospike_live_environment):
 @pytest.fixture
 def aerospike_worker(aerospike_initialized):
     """Spawn, register the OWN child PID, release gate, THEN permit SDK connect."""
+    import select
+
     config = aerospike_initialized
     operator = config["operator"]
-    worker = Path(__file__).with_name("aerospike_live_worker.py").resolve()
+    worker = (Path(__file__).parent / "utils" / "aerospike_live_worker.py").resolve()
     argv = [sys.executable, "-B", str(worker)]
     admission_lock = threading.Lock()
 

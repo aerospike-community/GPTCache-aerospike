@@ -4,9 +4,9 @@ No Docker provisioning, localhost adoption or simulated SDK responses live here.
 The parent must register this exact argv before sending the request on stdin.
 """
 
-import fcntl
 from datetime import datetime, timedelta
 import hashlib
+from importlib import metadata
 import json
 import os
 from pathlib import Path
@@ -17,6 +17,20 @@ from unittest.mock import patch
 import uuid
 
 import numpy as np
+
+
+# These historical experiments inspect the old aerospike_async extension (or
+# seed/read data for an experiment that does). They are not release tests.
+_LEGACY_SCENARIOS = frozenset({
+    "enum_minimal", "enum_wire", "enum_wire_seed", "eof_diagnostic", "retained_eof_points",
+})
+
+
+def legacy_diagnostics_supported():
+    try:
+        return metadata.version("aerospike-sdk") == "0.9.0a5"
+    except metadata.PackageNotFoundError:
+        return False
 
 
 def inspect_point(provider, kind, identity=None, controls=False):
@@ -706,6 +720,10 @@ def main():
         "mutation_mark_for_recovery", "mutation_recovered_inspection", "enum_diagnostic", "enum_minimal",
         "enum_wire", "enum_wire_seed", "enum_churn", "eof_diagnostic", "retained_eof_points",
         "ack_read_failure", "mutation_append_for_recovery", "mutation_close_for_recovery")
+    if request["scenario"] in _LEGACY_SCENARIOS and not legacy_diagnostics_supported():
+        raise RuntimeError("This diagnostic requires the legacy aerospike_async SDK")
+
+    import fcntl
     from gptcache.manager.scalar_data.aerospike_operator import (
         DockerMaintenanceOperator, _Journal, _host_boot, _process,
     )

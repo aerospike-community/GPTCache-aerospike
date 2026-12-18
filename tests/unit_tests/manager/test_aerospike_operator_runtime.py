@@ -20,6 +20,9 @@ import uuid
 
 import pytest
 
+if sys.platform != "linux":
+    pytest.skip("The Aerospike AP operator uses Linux process and filesystem APIs", allow_module_level=True)
+
 from gptcache.manager.scalar_data import aerospike_operator as op
 from gptcache.manager.scalar_data import _aerospike_operator_runtime as rt
 from test_aerospike_storage import (
@@ -65,6 +68,44 @@ def test_development_native_version_and_artifact_are_bound(
         with pytest.raises(op.OperatorRefusal,
                            match="^DEVELOPMENT_NATIVE_REQUIRES_APPROVED_CP314_ARTIFACT$"):
             rt._verify_development_native(native)
+
+
+@pytest.mark.parametrize("sdk_version,transport,native_version", [
+    ("0.9.0a5", "aerospike-async", "0.6.0a6+gptcache.enumfix1"),
+    ("1.0.0", "aerospike-native", "1.0.0"),
+    ("1.1.0", "aerospike-native", "1.1.0"),
+])
+def test_dependency_resolution_accepts_only_approved_pairs(
+        monkeypatch, sdk_version, transport, native_version):
+    dists = {name: SimpleNamespace(version="1.0.0", requires=[])
+             for name in ("numpy", "cachetools", "requests")}
+    dists["aerospike-sdk"] = SimpleNamespace(
+        version=sdk_version, requires=[f"{transport}=={native_version}"])
+    dists[transport] = SimpleNamespace(version=native_version, requires=[])
+    monkeypatch.setattr(rt.metadata, "distribution", dists.__getitem__)
+    verified = []
+    monkeypatch.setattr(rt, "_verify_development_native", verified.append)
+    assert rt._dependencies() == dists
+    assert verified == ([dists[transport]] if transport == "aerospike-async" else [])
+    dists[transport].version = "9.0.0"
+    with pytest.raises(op.OperatorRefusal, match="BUNDLE_DEPENDENCY_VERSION_MISMATCH"):
+        rt._dependencies()
+
+
+def test_released_sdk_resolves_and_passes_offline_smoke():
+    try:
+        sdk_version = metadata.version("aerospike-sdk")
+    except metadata.PackageNotFoundError:
+        pytest.skip("Optional aerospike-sdk is not installed")
+    if sdk_version != "1.1.0":
+        pytest.skip("This smoke test targets released aerospike-sdk 1.1.0")
+    dependencies = rt._dependencies()
+    pair = rt._bundle_sdk_pair({name: dist.version for name, dist in dependencies.items()})
+    assert pair == ("1.1.0", "aerospike-native", "1.1.0")
+    rt._verify_relocated_sdk(sys.prefix, *pair)
+    for mismatched_pair in ((pair[0], pair[1], "1.0.0"), ("1.0.0", pair[1], pair[2])):
+        with pytest.raises(op.OperatorRefusal, match="BUNDLE_RELOCATION_SDK_PAIR_MISMATCH"):
+            rt._verify_relocated_sdk(sys.prefix, *mismatched_pair)
 
 
 BOOT = str(uuid.UUID(int=1))
@@ -539,15 +580,15 @@ def test_real_core_initialization_with_actual_seal(boundary, model, monkeypatch,
     persist(boundary)
     binding = boundary.request["intent"]["binding"]
     if phase is None:
-        queue(session, Row(storage._key("root"), result_code=2), [], [], [])
+        queue(session, Row(storage._key("root"), result_code=2), [], [], [], [])
         for kind in ("qid", "sid", "rid"):
             queue(session, Row(storage._key(kind), result_code=2))
         queue(session, Row(storage._key("root")),
-              record_row(storage, "root", phase=0, bind=binding), [], [], [])
+              record_row(storage, "root", phase=0, bind=binding), [], [], [], [])
     else:
         queue(session, record_row(storage, "root", phase=phase, bind=binding))
         if phase == 0:
-            queue(session, [], [], [])
+            queue(session, [], [], [], [])
     if phase != 1:
         for kind in ("qid", "sid", "rid"):
             if phase is None:
@@ -555,7 +596,7 @@ def test_real_core_initialization_with_actual_seal(boundary, model, monkeypatch,
                       Row(storage._key(kind)), record_row(storage, kind))
             else:
                 queue(session, record_row(storage, kind))
-        queue(session, [], [], [])
+        queue(session, [], [], [], [])
         for kind in ("qid", "sid", "rid"):
             queue(session, record_row(storage, kind))
         queue(session, Row(storage._key("root")))
@@ -781,9 +822,9 @@ def frozen(tmp_path, monkeypatch):
     sdk_source.write_text("nonexecuted sdk fixture")
     sdk_source.chmod(0o444)
     description = {"version": 1, "platform": "linux-x86_64", "python": {"version": "fixture"},
-                   "packages": [{"name": "aerospike-sdk", "version": "1.0.0",
+                   "packages": [{"name": "aerospike-sdk", "version": "1.1.0",
                                  "members": {"frozen_sdk_source": {"__init__.py": rt._sha(sdk_source)}}},
-                                {"name": "aerospike-native", "version": "1.0.0",
+                                {"name": "aerospike-native", "version": "1.1.0",
                                  "members": {"aerospike_native/__init__.py":
                                              rt._sha(site / "aerospike_native/__init__.py")}},
                                 {"name": "numpy", "version": "fixture",
@@ -828,7 +869,7 @@ def test_bundle_provenance_refuses_foreign_or_mutated_artifact(frozen, fault):
     elif fault == "profile":
         description["platform"] = "foreign"
     elif fault == "native-version":
-        description["packages"][1]["version"] = "unknown"
+        description["packages"][1]["version"] = "1.0.0"
     elif fault == "link":
         (root / "link").symlink_to(root / "lib/owned.so")
     elif fault == "hardlink":

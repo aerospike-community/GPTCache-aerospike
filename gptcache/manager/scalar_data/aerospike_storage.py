@@ -816,13 +816,7 @@ class AerospikeStorage(CacheStorage):
             if status == "missing":
                 if self._boot is not None:
                     raise AerospikeStorageError("Missing initialization history; recovery required")
-                self._operator_inventory_empty()
-                vectors = self._sdk.DataSet.of(self.namespace, "gptc_v")
-                rows = self._session.query(vectors).with_txn(None).where(
-                    self._eq("scope", self.cache_scope)).bins(["scope"]).execute(
-                        on_error=self._sdk.ErrorStrategy.IN_STREAM)
-                if list(rows):
-                    raise AerospikeStorageError("Initialization conflicts with existing vectors")
+                self._require_empty_scope()
                 for kind in ("qid", "sid", "rid"):
                     other = self._key(kind)
                     _, absent = self._point(self._query(other), other)
@@ -1261,10 +1255,23 @@ class AerospikeStorage(CacheStorage):
             cache_scope=self.cache_scope, qids=tuple(qids), boot=boot, binding=binding,
         )
 
-    def _operator_inventory_empty(self):
+    def _require_empty_scope(self):
         for kind in ("q", "s", "r"):
             if self._scan(kind):
                 raise AerospikeStorageError("Initialization conflicts with owned data")
+        # Vector keys are scoped by cache_scope and qid, not by root boot.
+        # Never allocate from zero in a scope that already has vector records.
+        vectors = self._sdk.DataSet.of(self.namespace, "gptc_v")
+        rows = self._session.query(vectors).with_txn(None).where(
+            self._eq("scope", self.cache_scope)).bins(["scope"]).execute(
+                on_error=self._sdk.ErrorStrategy.IN_STREAM)
+        try:
+            if any(True for _ in rows):
+                raise AerospikeStorageError(
+                    "Initialization conflicts with existing vectors or an incomplete vector inventory")
+        finally:
+            if hasattr(rows, "close"):
+                rows.close()
 
     @_synchronized
     def _initialize_scope(self, *, initialization_context, boot, binding, root_attempted):
@@ -1282,7 +1289,7 @@ class AerospikeStorage(CacheStorage):
         if status == "missing":
             if root_attempted:
                 raise AerospikeStorageError("Root absent after prior attempt; history cannot be adopted")
-            self._operator_inventory_empty()
+            self._require_empty_scope()
             for kind in ("qid", "sid", "rid"):
                 other = self._key(kind)
                 _, absent = self._point(self._query(other), other)
@@ -1300,7 +1307,7 @@ class AerospikeStorage(CacheStorage):
         if root["phase"] == 1:
             self.create()
             return
-        self._operator_inventory_empty()
+        self._require_empty_scope()
         for kind in ("qid", "sid", "rid"):
             self._operator_context(initialization_context, "initialize", boot=boot, binding=binding)
             other = self._key(kind)
@@ -1310,7 +1317,7 @@ class AerospikeStorage(CacheStorage):
                 row, status = self._point(self._query(other), other)
             if status != "ok" or self._validate(kind, row)["hi"] != 0:
                 raise AerospikeStorageError("Initialization allocator is not owned and pristine")
-        self._operator_inventory_empty()
+        self._require_empty_scope()
         for kind in ("qid", "sid", "rid"):
             if self._read(kind)[1]["hi"] != 0:
                 raise AerospikeStorageError("Initialization allocator changed")

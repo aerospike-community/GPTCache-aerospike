@@ -6,7 +6,7 @@ from unittest.mock import Mock
 import pytest
 
 from test_aerospike_storage import (
-    Row, model, no_network_or_installs, queue, record_row, sdk, slots_row,
+    Record, Row, model, no_network_or_installs, queue, record_row, sdk, slots_row,
 )
 
 
@@ -44,6 +44,30 @@ def test_sc_batch_is_one_transaction_including_initial_session(transactional):
     assert all(name != "with_txn" for b in session.executed for name, _ in b.calls)
     assert not any(name == "add" and args[0] == "adm"
                    for b in session.executed for name, args in b.calls)
+
+
+@pytest.mark.parametrize("vector_failure", [False, True])
+def test_sc_initialization_refuses_nonempty_or_failed_vector_inventory(transactional, vector_failure):
+    storage, session, module, events = transactional
+    storage._boot = None
+    storage._active = False
+    item = storage._sdk.DataSet.of(storage.namespace, "gptc_v").id(
+        module._json(["gptc", 1, storage.cache_scope, "v", 1]))
+    row = (Row(item, result_code=module_code("PARAMETER_ERROR")) if vector_failure
+           else Row(item, Record({"scope": storage.cache_scope})))
+    queue(session, Row(storage._key("root"), result_code=module_code("KEY_NOT_FOUND_ERROR")),
+          [], [], [], row)
+    with pytest.raises(module.AerospikeStorageError) as error:
+        storage._create_sc_scope()
+    assert error.value.phase == "ABORTED_TRANSACTION"
+    assert "existing vectors" in str(error.value.__cause__)
+    assert events == ["begin", "abort"]
+    assert storage._boot is None and not storage._active
+    vector_query = session.executed[-1]
+    assert vector_query.target.set_name == "gptc_v"
+    assert ("with_txn", (None,)) in vector_query.calls
+    assert ("where", (storage._eq("scope", storage.cache_scope),)) in vector_query.calls
+    assert not any(name == "insert" for b in session.executed for name, _ in b.calls)
 
 
 def test_sc_batch_aborts_on_later_record_failure(transactional):

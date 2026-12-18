@@ -6,6 +6,7 @@ from gptcache.manager.scalar_data.aerospike_storage import (
     AerospikeStorage, AerospikeStorageError, _id, _integer, _json,
 )
 from gptcache.manager.vector_data.base import VectorBase, VectorData
+from gptcache.similarity_evaluation.distance import SearchDistanceEvaluation
 
 
 _MAX_FLOAT32_DIMENSION = 65536
@@ -65,6 +66,16 @@ class AerospikeVectorStore(VectorBase):
                 except BaseException:
                     raise exc
             raise
+
+    def validate_cache_evaluation(self, evaluation):
+        """Require an explicit compatible evaluator for non-L2 cache search."""
+        # KReciprocalEvaluation also assumes L2 and inherits this evaluator.
+        if self.metric != "L2" and isinstance(evaluation, SearchDistanceEvaluation):
+            raise ValueError(
+                f"Aerospike metric {self.metric!r} is incompatible with "
+                f"{type(evaluation).__name__}; use metric='L2' or supply an explicit "
+                "evaluator compatible with the metric's scores or embeddings."
+            )
 
     def _check_capabilities(self):
         cluster = self._storage._cluster

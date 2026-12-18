@@ -7,6 +7,8 @@ from datetime import timedelta
 from enum import Enum
 import hashlib
 import importlib
+import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -22,13 +24,26 @@ import pytest
 
 
 class TestLiveLauncherStructure:
-    @pytest.mark.parametrize("node", ["BB9000000000009", "BB900000000000A"])
-    def test_retention_expected_node_is_bound_to_pinned_deployment(self, tmp_path, node):
+    @staticmethod
+    def load_worker():
         root = Path(__file__).resolve().parents[3]
         spec = importlib.util.spec_from_file_location(
-            "live_worker_node_probe", root / "tests/integration_tests/manager/aerospike_live_worker.py")
+            "live_worker_node_probe", root / "tests/integration_tests/utils/aerospike_live_worker.py")
         worker = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(worker)
+        return worker
+
+    @pytest.mark.parametrize("scenario", ["enum_minimal", "enum_wire", "eof_diagnostic"])
+    def test_historical_diagnostics_refuse_released_sdk_before_admission(self, monkeypatch, scenario):
+        worker = self.load_worker()
+        monkeypatch.setattr(worker.metadata, "version", lambda name: "1.1.0")
+        monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"scenario": scenario})))
+        with pytest.raises(RuntimeError, match="requires the legacy aerospike_async SDK"):
+            worker.main()
+
+    @pytest.mark.parametrize("node", ["BB9000000000009", "BB900000000000A"])
+    def test_retention_expected_node_is_bound_to_pinned_deployment(self, tmp_path, node):
+        worker = self.load_worker()
         config = tmp_path / "public.conf"
         raw = ("service {\n    node-id " + node + "\n}\n").encode("ascii")
         config.write_bytes(raw)
@@ -41,8 +56,10 @@ class TestLiveLauncherStructure:
 
     def test_schedule_releases_acknowledged_admission_even_when_observer_fails(self):
         root = Path(__file__).resolve().parents[3]
-        tree = ast.parse((root / "tests/integration_tests/manager/test_aerospike_storage.py").read_text())
-        scenario = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+        tree = ast.parse((root / "tests/integration_tests/test_aerospike.py").read_text())
+        suite = next(node for node in tree.body if isinstance(node, ast.ClassDef)
+                     and node.name == "TestAPOperator")
+        scenario = next(node for node in suite.body if isinstance(node, ast.FunctionDef)
                         and node.name == "test_concurrent_mutation_admitted_append_mark_get_purge")
         settlement = next(node for node in ast.walk(scenario)
                           if isinstance(node, ast.Try) and node.finalbody)
@@ -54,7 +71,7 @@ class TestLiveLauncherStructure:
 
     def test_worker_releases_shared_lock_before_native_client_construction(self):
         root = Path(__file__).resolve().parents[3]
-        tree = ast.parse((root / "tests/integration_tests/manager/aerospike_live_worker.py").read_text())
+        tree = ast.parse((root / "tests/integration_tests/utils/aerospike_live_worker.py").read_text())
         main = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "main")
         locks = [node for node in main.body if isinstance(node, ast.With)]
         assert len(locks) == 1
@@ -72,7 +89,7 @@ class TestLiveLauncherStructure:
 
     def test_parent_serializes_only_admission_not_database_work(self):
         root = Path(__file__).resolve().parents[3]
-        tree = ast.parse((root / "tests/integration_tests/manager/conftest.py").read_text())
+        tree = ast.parse((root / "tests/integration_tests/conftest.py").read_text())
         fixture = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
                        and node.name == "aerospike_worker")
         run = next(node for node in fixture.body if isinstance(node, ast.FunctionDef) and node.name == "run")
@@ -1911,10 +1928,10 @@ class TestOperatorPrimitiveBoundary:
         storage, session, _ = model
         actions = []
         self.validator(monkeypatch, lambda context, **binding: actions.append(binding["action"]))
-        queue(session, record_row(storage, "root", phase=0), [], [], [])
+        queue(session, record_row(storage, "root", phase=0), [], [], [], [])
         for kind in ("qid", "sid", "rid"):
             queue(session, record_row(storage, kind))
-        queue(session, [], [], [])
+        queue(session, [], [], [], [])
         for kind in ("qid", "sid", "rid"):
             queue(session, record_row(storage, kind))
         queue(session, Row(storage._key("root")))
@@ -1938,14 +1955,14 @@ class TestOperatorPrimitiveBoundary:
         storage, session, _ = model
         actions = []
         self.validator(monkeypatch, lambda context, **binding: actions.append(binding["action"]))
-        queue(session, Row(storage._key("root"), result_code=2), [], [], [])
+        queue(session, Row(storage._key("root"), result_code=2), [], [], [], [])
         for kind in ("qid", "sid", "rid"):
             queue(session, Row(storage._key(kind), result_code=2))
-        queue(session, Row(storage._key("root")), record_row(storage, "root", phase=0), [], [], [])
+        queue(session, Row(storage._key("root")), record_row(storage, "root", phase=0), [], [], [], [])
         for kind in ("qid", "sid", "rid"):
             queue(session, Row(storage._key(kind), result_code=2), Row(storage._key(kind)),
                   record_row(storage, kind))
-        queue(session, [], [], [])
+        queue(session, [], [], [], [])
         for kind in ("qid", "sid", "rid"):
             queue(session, record_row(storage, kind))
         queue(session, Row(storage._key("root")))
@@ -1956,3 +1973,25 @@ class TestOperatorPrimitiveBoundary:
         inserted = [args[0] for builder in session.executed for name, args in builder.calls if name == "insert"]
         assert inserted == [storage._key(kind) for kind in ("root", "qid", "sid", "rid")]
         assert actions == ["initialize", "create_root", "initialize", "initialize", "initialize", "activate"]
+
+    @pytest.mark.parametrize("root_attempted", [False, True])
+    def test_initialization_refuses_existing_scoped_vectors_before_any_write(
+            self, model, monkeypatch, root_attempted):
+        storage, session, module = model
+        actions = []
+        self.validator(monkeypatch, lambda context, **binding: actions.append(binding["action"]))
+        root = (record_row(storage, "root", phase=0) if root_attempted
+                else Row(storage._key("root"), result_code=Code.KEY_NOT_FOUND_ERROR))
+        item = DataSet.of(storage.namespace, "gptc_v").id(
+            module._json(["gptc", 1, storage.cache_scope, "v", 1]))
+        queue(session, root, [], [], [], Row(item, Record({"scope": storage.cache_scope})))
+        with pytest.raises(module.AerospikeStorageError, match="existing vectors"):
+            storage._initialize_scope(initialization_context=object(), boot=storage._boot,
+                                      binding="a" * 64, root_attempted=root_attempted)
+        assert not storage._active
+        assert actions == ["initialize"]
+        assert [builder.target.set_name for builder in session.executed] == [
+            "gptc_meta", "gptc_q", "gptc_s", "gptc_r", "gptc_v",
+        ]
+        assert ("where", (storage._eq("scope", storage.cache_scope),)) in session.executed[-1].calls
+        assert not any(name == "insert" for b in session.executed for name, _ in b.calls)

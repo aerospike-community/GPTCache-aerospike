@@ -10,7 +10,7 @@ import csv
 from datetime import timedelta
 import fcntl
 import hashlib
-from importlib import metadata
+from importlib import import_module, metadata
 import os
 from pathlib import Path
 import re
@@ -41,6 +41,7 @@ _OWNED_PROVIDER = None
 _BUNDLE_SDK_PAIRS = (
     ("0.9.0a5", "aerospike-async", "0.6.0a6+gptcache.enumfix1"),
     ("1.0.0", "aerospike-native", "1.0.0"),
+    ("1.1.0", "aerospike-native", "1.1.0"),
 )
 _DEVELOPMENT_NATIVE_ARTIFACTS = {
     "0.6.0a6+gptcache.enumfix1":
@@ -590,6 +591,16 @@ def _verify_development_native(native):
              "DEVELOPMENT_NATIVE_REQUIRES_APPROVED_CP314_ARTIFACT")
 
 
+def _bundle_sdk_pair(versions):
+    transport = [name for name in ("aerospike-async", "aerospike-native") if name in versions]
+    _require(len(transport) == 1 and "aerospike-sdk" in versions,
+             "BUNDLE_SDK_PROVENANCE_MISSING")
+    name = transport[0]
+    pair = (versions["aerospike-sdk"], name, versions[name])
+    _require(pair in _BUNDLE_SDK_PAIRS, "UNSUPPORTED_BUNDLE_SDK_PAIR")
+    return pair
+
+
 def _dependencies():
     """Resolve installed metadata only. No index, installer or import fallback."""
     from packaging.requirements import Requirement
@@ -619,12 +630,8 @@ def _dependencies():
             _require(not req.specifier or selected.version in req.specifier,
                      "BUNDLE_DEPENDENCY_VERSION_MISMATCH")
             todo.append(req.name)
-    sdk = found["aerospike-sdk"]
-    transport = [k for k in found if k in ("aerospike-async", "aerospike-native")]
-    _require(len(transport) == 1 and (
-        sdk.version, transport[0], found[transport[0]].version) in _BUNDLE_SDK_PAIRS,
-             "UNSUPPORTED_BUNDLE_SDK_PAIR")
-    if sdk.version == "0.9.0a5":
+    _, transport, _ = _bundle_sdk_pair({name: dist.version for name, dist in found.items()})
+    if transport == "aerospike-async":
         _verify_development_native(found["aerospike-async"])
     return found
 
@@ -778,7 +785,6 @@ def _inventory(root):
 
 
 def _verify_members(root, packages):
-    op = _operator()
     sites = list(root.glob("python/lib/python*/site-packages"))
     _require(len(sites) == 1, "BUNDLE_SITE_PACKAGES_LAYOUT")
     site, expected, sdk_members = sites[0], set(), {}
@@ -823,13 +829,8 @@ def _verify_bundle(root, *, expected=None):
              "linux-x86_64" and description["files"] == _inventory(root),
              "BUNDLE_PROVENANCE_CHANGED")
     packages = {p["name"].lower().replace("_", "-"): p for p in description["packages"]}
-    _require("aerospike-sdk" in packages and "numpy" in packages and
-             ("aerospike-async" in packages) != ("aerospike-native" in packages),
-             "BUNDLE_SDK_PROVENANCE_MISSING")
-    transport = "aerospike-async" if "aerospike-async" in packages else "aerospike-native"
-    _require((packages["aerospike-sdk"]["version"], transport,
-              packages[transport]["version"]) in _BUNDLE_SDK_PAIRS,
-             "UNSUPPORTED_BUNDLE_SDK_PAIR")
+    _require("numpy" in packages, "BUNDLE_SDK_PROVENANCE_MISSING")
+    _bundle_sdk_pair({name: package["version"] for name, package in packages.items()})
     _verify_members(root, description["packages"])
     source = Path(__file__).parents[2]
     current = {p.relative_to(source).as_posix(): _sha(p)
@@ -842,6 +843,33 @@ def _verify_bundle(root, *, expected=None):
         _require(_sha(root / "lib" / name) == origin["sha256"],
                  "BUNDLE_ELF_PROVENANCE_CHANGED")
     return description
+
+
+def _verify_relocated_sdk(prefix, sdk_version, transport, transport_version):
+    from gptcache.manager.scalar_data.aerospike_storage import _module_owned  # pylint: disable=import-outside-toplevel
+
+    _require(sys.prefix == prefix, "BUNDLE_RELOCATION_PREFIX_MISMATCH")
+    for dist_name, version in (("aerospike-sdk", sdk_version), (transport, transport_version)):
+        dist = metadata.distribution(dist_name)
+        _require(dist.version == version, "BUNDLE_RELOCATION_SDK_PAIR_MISMATCH")
+        _module_owned(dist, import_module(dist_name.replace("-", "_")))
+    for name in ("ssl", "sqlite3", "numpy"):
+        import_module(name)
+
+    from aerospike_sdk.policy import (  # pylint: disable=import-outside-toplevel
+        Mode, OpKind, OpShape, SystemSettings, TransactionSettings,
+    )
+
+    behavior = _runtime_behavior()
+    _require(all(behavior.get_settings(OpKind.READ, OpShape.QUERY, mode)
+                 .total_timeout.total_seconds() == 3 for mode in Mode) and
+             all(behavior.get_settings(kind, shape, mode).max_retries == 0
+                 for kind in OpKind for shape in OpShape for mode in Mode),
+             "BUNDLE_RELOCATION_POLICY_MISMATCH")
+    settings = SystemSettings(transactions=TransactionSettings(
+        implicit_batch_write_transactions=False))
+    _require(settings.transactions.implicit_batch_write_transactions is False,
+             "BUNDLE_RELOCATION_TRANSACTION_SETTINGS_MISMATCH")
 
 
 def _prepare_runtime_bundle(journal_dir):
@@ -923,31 +951,16 @@ def _prepare_runtime_bundle(journal_dir):
         _verify_bundle(root)
         # Relocation/import self-test in a fresh isolated process, no SDK connect.
         program = (
-            "import sys,importlib;sys.path.insert(0,sys.argv[1]);"
-            "import ssl,sqlite3,numpy,aerospike_sdk;"
-            "from gptcache.manager.scalar_data.aerospike_storage import _module_owned;"
-            "from importlib.metadata import distribution;"
-            "from gptcache.manager.scalar_data._aerospike_operator_runtime import _runtime_behavior;"
-            "from aerospike_sdk.policy import Mode,OpKind,OpShape,SystemSettings,TransactionSettings;"
-            "b=_runtime_behavior();"
-            "assert all(b.get_settings(OpKind.READ,OpShape.QUERY,m).total_timeout.total_seconds()==3 "
-            "for m in Mode);"
-            "assert all(b.get_settings(k,s,m).max_retries==0 "
-            "for k in OpKind for s in OpShape for m in Mode);"
-            "_module_owned(distribution('aerospike-sdk'),aerospike_sdk);"
-            "_module_owned(distribution(sys.argv[3]),"
-            "importlib.import_module(sys.argv[3].replace('-','_')));"
-            "assert SystemSettings(transactions=TransactionSettings("
-            "implicit_batch_write_transactions=False)).transactions."
-            "implicit_batch_write_transactions is False;"
-            "assert distribution('aerospike-sdk').version in ('0.9.0a5','1.0.0');"
-            "assert sys.prefix==sys.argv[2]"
+            "import sys;sys.path.insert(0,sys.argv[1]);"
+            "from gptcache.manager.scalar_data._aerospike_operator_runtime "
+            "import _verify_relocated_sdk;"
+            "_verify_relocated_sdk(*sys.argv[2:])"
         )
+        pair = _bundle_sdk_pair({name: dist.version for name, dist in dependencies.items()})
         result = subprocess.run(
             [str(root / "lib/ld-linux-x86-64.so.2"), "--library-path", str(root / "lib"),
              str(root / "python/bin/python3"), "-I", "-B", "-c", program,
-             str(root / "source"), str(root / "python"),
-             "aerospike-async" if "aerospike-async" in dependencies else "aerospike-native"],
+             str(root / "source"), str(root / "python"), *pair],
             capture_output=True, timeout=30, env={"PATH": "/usr/bin:/bin", "LANG": "C"})
         _require(result.returncode == 0, "BUNDLE_RELOCATION_IMPORT_SELFTEST_FAILED")
         root.chmod(0o555)
